@@ -16,11 +16,18 @@
 // en absoluto. Así: el primer documento se activa rápido (trozos chicos, directo a
 // GitHub) y, pasado un rato, TODO (ese documento y los que vengan después) se sirve
 // desde la caché de Cloudflare, instantáneo.
+//
+// ALGUNOS materiales (los que suben las administradoras desde el panel, o los que
+// agrego yo cuando el adjunto del Release no se pudo subir) no están como adjunto
+// del Release, sino como archivo normal del repositorio, en /materiales/<nombre>.
+// Por eso cada pedido prueba PRIMERO el Release y, si no está ahí (404), cae a ese
+// archivo del repo vía raw.githubusercontent.com — mismo resultado para la persona.
 const REPO = 'gloriaaquijeperez/frioteam-aula-tecnica';
 const TAG = 'materiales-v1';
+const BRANCH = 'main';
 // Súbelo cada vez que se reemplaza un archivo del Release (mismo nombre, contenido nuevo):
 // cambia la clave de caché para que Cloudflare no siga sirviendo la copia vieja ya guardada.
-const CACHE_BUST = 'v2';
+const CACHE_BUST = 'v3';
 
 // Mientras este "worker" sigue caliente (unos minutos; lo decide Cloudflare, no
 // nosotros), recordamos aquí si YA hay una copia completa de un archivo bajándose
@@ -28,16 +35,41 @@ const CACHE_BUST = 'v2';
 // archivo.
 const inFlight = new Map();
 
+function upstreamsFor(name){
+  return [
+    `https://github.com/${REPO}/releases/download/${TAG}/${encodeURIComponent(name)}`,
+    `https://raw.githubusercontent.com/${REPO}/${BRANCH}/materiales/${encodeURIComponent(name)}`,
+  ];
+}
+
+// Prueba cada URL candidata en orden y se queda con la primera que responda bien
+// (200 sin Range pedido, o 200/206 cuando sí se pidió un Range).
+async function fetchFirstOk(urls, extraHeaders){
+  let last = null;
+  for (const url of urls) {
+    try {
+      const resp = await fetch(url, {
+        redirect: 'follow',
+        headers: { 'User-Agent': 'Mozilla/5.0 (FrioteamAulaTecnica)', ...extraHeaders },
+      });
+      if (resp.ok || resp.status === 206) return resp;
+      last = resp;
+    } catch (e) { /* intenta la siguiente URL */ }
+  }
+  return last;
+}
+
 function buildHeaders(name, upstreamResp){
   const headers = new Headers();
-  // Forzamos siempre 'application/pdf': GitHub entrega los adjuntos de Release como
-  // 'application/octet-stream' (binario genérico), y con eso Chrome no activa su
-  // visor de PDF integrado dentro del iframe, solo descarga el archivo.
+  // Forzamos siempre 'application/pdf': tanto los adjuntos de Release como el
+  // raw.githubusercontent.com de respaldo pueden llegar como binario genérico,
+  // y con eso Chrome no activa su visor de PDF integrado dentro del iframe, solo
+  // descarga el archivo.
   headers.set('Content-Type', 'application/pdf');
   headers.set('Content-Disposition', 'inline; filename="' + name + '"');
   headers.set('Accept-Ranges', 'bytes');
   // 30 días: estos materiales casi no cambian, y si se reemplaza alguno basta con
-  // subir un nuevo Release o purgar la caché de Cloudflare.
+  // subir un nuevo Release/commit o purgar la caché de Cloudflare.
   headers.set('Cache-Control', 'public, max-age=2592000');
   const len = upstreamResp.headers.get('Content-Length');
   if (len) headers.set('Content-Length', len);
@@ -46,14 +78,11 @@ function buildHeaders(name, upstreamResp){
 
 // Baja el archivo COMPLETO (sin Range) y lo deja guardado en la caché de Cloudflare,
 // una sola vez por archivo, sin bloquear la respuesta que ya se le dio a la persona.
-function ensureFullFileCached(name, upstream, cacheKeyRequest, cache, waitUntil){
+function ensureFullFileCached(name, upstreams, cacheKeyRequest, cache, waitUntil){
   if (inFlight.has(name)) return;
   const job = (async () => {
-    const upstreamResp = await fetch(upstream, {
-      redirect: 'follow',
-      headers: { 'User-Agent': 'Mozilla/5.0 (FrioteamAulaTecnica)' },
-    });
-    if (!upstreamResp.ok) return;
+    const upstreamResp = await fetchFirstOk(upstreams, {});
+    if (!upstreamResp || !upstreamResp.ok) return;
     const headers = buildHeaders(name, upstreamResp);
     const full = new Response(upstreamResp.body, { status: 200, headers });
     await cache.put(cacheKeyRequest, full);
@@ -73,6 +102,7 @@ export async function onRequestGet({ params, request, waitUntil }) {
   cacheUrl.search = '?' + CACHE_BUST;
   const cacheKeyRequest = new Request(cacheUrl.toString());
   const range = request.headers.get('Range');
+  const upstreams = upstreamsFor(name);
 
   // 1) Si ya tenemos el archivo completo guardado, Cloudflare resuelve el pedido de
   // una (incluyendo si el navegador pidió un "Range": cache.match entiende ese
@@ -86,27 +116,17 @@ export async function onRequestGet({ params, request, waitUntil }) {
     return resp;
   }
 
-  const upstream = `https://github.com/${REPO}/releases/download/${TAG}/${encodeURIComponent(name)}`;
-
   // 2) Todavía no está en caché. Si el navegador pidió un trozo concreto ("Range",
-  // lo normal con PDF.js), lo reenviamos DIRECTO a GitHub: así el documento se
-  // puede activar rápido desde el primer momento, sin esperar a que se baje
-  // completo. De paso, dejamos encaminada (en segundo plano) la descarga completa
-  // para que las próximas veces sea instantáneo.
+  // lo normal con PDF.js), lo reenviamos DIRECTO a la primera fuente que responda:
+  // así el documento se puede activar rápido desde el primer momento, sin esperar a
+  // que se baje completo. De paso, dejamos encaminada (en segundo plano) la descarga
+  // completa para que las próximas veces sea instantáneo.
   if (range) {
-    ensureFullFileCached(name, upstream, cacheKeyRequest, cache, waitUntil);
-    let upstreamResp;
-    try {
-      upstreamResp = await fetch(upstream, {
-        redirect: 'follow',
-        headers: { 'User-Agent': 'Mozilla/5.0 (FrioteamAulaTecnica)', Range: range },
-      });
-    } catch (e) {
-      return new Response('No se pudo contactar a GitHub.', { status: 502 });
-    }
-    if (!upstreamResp.ok && upstreamResp.status !== 206) {
-      return new Response('No se encontró el archivo en el Release de GitHub: ' + name, {
-        status: upstreamResp.status,
+    ensureFullFileCached(name, upstreams, cacheKeyRequest, cache, waitUntil);
+    const upstreamResp = await fetchFirstOk(upstreams, { Range: range });
+    if (!upstreamResp || (!upstreamResp.ok && upstreamResp.status !== 206)) {
+      return new Response('No se encontró el archivo: ' + name, {
+        status: (upstreamResp && upstreamResp.status) || 404,
       });
     }
     const headers = buildHeaders(name, upstreamResp);
@@ -130,18 +150,10 @@ export async function onRequestGet({ params, request, waitUntil }) {
     }
   }
 
-  let upstreamResp;
-  try {
-    upstreamResp = await fetch(upstream, {
-      redirect: 'follow',
-      headers: { 'User-Agent': 'Mozilla/5.0 (FrioteamAulaTecnica)' },
-    });
-  } catch (e) {
-    return new Response('No se pudo contactar a GitHub.', { status: 502 });
-  }
-  if (!upstreamResp.ok) {
-    return new Response('No se encontró el archivo en el Release de GitHub: ' + name, {
-      status: upstreamResp.status,
+  const upstreamResp = await fetchFirstOk(upstreams, {});
+  if (!upstreamResp || !upstreamResp.ok) {
+    return new Response('No se encontró el archivo: ' + name, {
+      status: (upstreamResp && upstreamResp.status) || 404,
     });
   }
 
